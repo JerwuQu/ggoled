@@ -242,7 +242,8 @@ fn main() {
     assert!(unsafe { sdl::SDL_Init(sdl::SDL_INIT_VIDEO) });
     let icon = Icon::load(include_bytes!("../assets/ggoled.png"));
     let icon_error = Icon::load(include_bytes!("../assets/ggoled_error.png"));
-    let tray = unsafe { sdl::SDL_CreateTray(icon_error.surf, c"ggoled".as_ptr()) };
+    let tooltip = if cfg!(target_os = "macos") { std::ptr::null() } else { c"ggoled".as_ptr() };
+    let tray = unsafe { sdl::SDL_CreateTray(icon_error.surf, tooltip) };
     assert!(!tray.is_null());
     let menu = unsafe { sdl::SDL_CreateTrayMenu(tray) };
     assert!(!menu.is_null());
