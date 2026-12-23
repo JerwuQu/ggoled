@@ -10,7 +10,23 @@ const SCREEN_REPORT_SIZE: usize = 1024;
 const SCREEN_WIDTH: usize = 128;
 const SCREEN_HEIGHT: usize = 64;
 
-type DrawReport = [u8; SCREEN_REPORT_SIZE];
+// Arctis Nova Pro Omni (PID 0x2290). Confirmed against a USB capture of
+// SteelSeries GG driving the DAC:
+// - draw_bitmap (0x93) goes over 1036-byte HID feature reports with report ID 1
+// - the base station's own status strip occupies the top 12 rows; GG leaves it
+//   alone and draws the 128x52 area below it (y = 12)
+// - pixel encoding is the same column-major 1bpp layout as the Nova Pro
+const OMNI_REPORT_SIZE: usize = 1036;
+const OMNI_Y_OFFSET: usize = 12;
+const OMNI_SCREEN_HEIGHT: usize = SCREEN_HEIGHT - OMNI_Y_OFFSET;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceModel {
+    /// Arctis Nova Pro (Wired/Wireless/Xbox) and Nova Elite
+    NovaPro,
+    /// Arctis Nova Pro Omni (PID 0x2290)
+    NovaProOmni,
+}
 
 struct ReportDrawable<'a> {
     bitmap: &'a Bitmap,
@@ -20,6 +36,37 @@ struct ReportDrawable<'a> {
     dst_y: usize,
     src_x: usize,
     src_y: usize,
+}
+
+/// Builds the `draw_bitmap` (0x93) HID feature report for one drawable region.
+///
+/// Both device families share the same pixel layout: `[id, 0x93, x, y, w, h]`
+/// followed by column-major 1bpp pixels (height padded to a multiple of 8).
+/// The Omni differs in report size (1036), report ID (0x01) and has its
+/// drawable area start below the base station's 12-row status strip.
+fn encode_report(model: DeviceModel, report_id: u8, d: &ReportDrawable) -> Vec<u8> {
+    let (report_size, y_offset) = match model {
+        DeviceModel::NovaPro => (SCREEN_REPORT_SIZE, 0),
+        DeviceModel::NovaProOmni => (OMNI_REPORT_SIZE, OMNI_Y_OFFSET),
+    };
+    let mut report = vec![0u8; report_size];
+    report[0] = report_id; // hid report id
+    report[1] = 0x93; // command id
+    report[2] = d.dst_x as u8;
+    report[3] = (d.dst_y + y_offset) as u8;
+    // Pad height to multiple of 8 to align with device blocks.
+    let padded_h = d.h.div_ceil(8) * 8;
+    report[4] = d.w as u8;
+    report[5] = padded_h as u8;
+    for y in 0..d.h {
+        for x in 0..d.w {
+            // NOTE: report has columns rather than rows
+            let ri = x * padded_h + y;
+            let pi = (d.src_y + y) * d.bitmap.w + (d.src_x + x);
+            report[(ri / 8) + 6] |= (d.bitmap.data[pi] as u8) << (ri % 8);
+        }
+    }
+    report
 }
 
 #[derive(Debug)]
@@ -59,6 +106,7 @@ impl DeviceMerge {
 
 pub struct Device {
     dev: DeviceMerge,
+    model: DeviceModel,
     pub width: usize,
     pub height: usize,
     oled_report_id: u8,
@@ -68,6 +116,26 @@ impl Device {
     /// Connect to a SteelSeries GG device.
     pub fn connect() -> anyhow::Result<Device> {
         let api = HidApi::new()?;
+
+        // Arctis Nova Pro Omni (PID 0x2290): the OLED collection is the vendor
+        // usage page 0xFFC0. The DAC exposes a single HID collection for the
+        // OLED and status events, so it is always treated as merged.
+        if let Some(info) = api
+            .device_list()
+            .find(|d| d.vendor_id() == 0x1038 && d.product_id() == 0x2290 && d.usage_page() == 0xffc0)
+        {
+            let Ok(dev) = info.open_device(&api) else {
+                bail!("Failed to connect to USB device");
+            };
+            return Ok(Device {
+                dev: DeviceMerge::Merged(dev),
+                model: DeviceModel::NovaProOmni,
+                width: SCREEN_WIDTH,
+                height: OMNI_SCREEN_HEIGHT,
+                oled_report_id: 0x01,
+                info_report_id: 0x01,
+            });
+        }
 
         // Find all connected devices matching given Vendor/Product IDs and interface
         let device_infos: Vec<_> = api
@@ -154,6 +222,7 @@ impl Device {
 
         Ok(Device {
             dev,
+            model: DeviceModel::NovaPro,
             width: SCREEN_WIDTH,
             height: SCREEN_HEIGHT,
             oled_report_id,
@@ -184,6 +253,7 @@ impl Device {
             println!("interface={}", info.interface_number());
             println!("path={}", info.path().to_string_lossy());
             println!("usage={}", info.usage());
+            println!("usage_page={:#06x}", info.usage_page());
             if let Ok(dev) = info.open_device(&api) {
                 let mut buf = [0u8; MAX_REPORT_DESCRIPTOR_SIZE];
                 if let Ok(sz) = dev.get_report_descriptor(&mut buf) {
@@ -204,27 +274,10 @@ impl Device {
         Ok(())
     }
 
-    // Creates a HID report for a `ReportDrawable`
-    // The Bitmap must already be within the report limits (from `split_for_report`)
-    fn create_report(&self, d: &ReportDrawable) -> DrawReport {
-        let mut report: DrawReport = [0; SCREEN_REPORT_SIZE];
-        report[0] = self.oled_report_id; // hid report id
-        report[1] = 0x93; // command id
-        report[2] = d.dst_x as u8;
-        report[3] = d.dst_y as u8;
-        // Pad height to multiple of 8 to align with device blocks.
-        let padded_h = d.h.div_ceil(8) * 8;
-        report[4] = d.w as u8;
-        report[5] = padded_h as u8;
-        for y in 0..d.h {
-            for x in 0..d.w {
-                // NOTE: report has columns rather than rows
-                let ri = x * padded_h + y;
-                let pi = (d.src_y + y) * d.bitmap.w + (d.src_x + x);
-                report[(ri / 8) + 6] |= (d.bitmap.data[pi] as u8) << (ri % 8);
-            }
-        }
-        report
+    // Creates a HID feature report for a `ReportDrawable`
+    // The Bitmap must already be within the report limits (from `prepare_for_report`)
+    fn create_report(&self, d: &ReportDrawable) -> Vec<u8> {
+        encode_report(self.model, self.oled_report_id, d)
     }
 
     // Splits up a `Bitmap` to be appropriately sized for being able to send over USB HID
@@ -364,7 +417,12 @@ impl Device {
             // can fetch this info with a [0x06, 0xb7] command, but [0x06, 0xb0] seems superior (?)
             (0x07, 0xb7) => vec![DeviceEvent::Battery {
                 headset: buf[2],
-                charging: buf[3],
+                // Omni reports charging state at byte 4 (byte 3 is the charging case battery)
+                charging: if self.model == DeviceModel::NovaProOmni {
+                    buf[4]
+                } else {
+                    buf[3]
+                },
                 // NOTE: there's a possibility `buf[4]` represents either the max value or simply just `8` for connected
             }],
 
@@ -390,13 +448,22 @@ impl Device {
             // there's a couple of bytes i've got no idea what they're supposed to represent
             (id, 0xb0) if id == self.info_report_id => vec![
                 DeviceEvent::HeadsetConnection {
-                    wireless: buf[15] == 8,
+                    // Omni: wireless pairing state is at byte 14, charging state at byte 15
+                    wireless: if self.model == DeviceModel::NovaProOmni {
+                        buf[14] == 8
+                    } else {
+                        buf[15] == 8
+                    },
                     bluetooth: buf[5] == 1,
                     bluetooth_on: buf[4] == 4,
                 },
                 DeviceEvent::Battery {
                     headset: buf[6],
-                    charging: buf[7],
+                    charging: if self.model == DeviceModel::NovaProOmni {
+                        buf[15]
+                    } else {
+                        buf[7]
+                    },
                     // NOTE: `buf[15]` seems to behave the same as `buf[4]` in the event
                 },
             ],
@@ -433,5 +500,81 @@ impl Device {
             }
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Real 1036-byte draw_bitmap feature reports captured from SteelSeries GG
+    // driving an Arctis Nova Pro Omni (USB capture attached to issue #33).
+    const GG_LEFT: &[u8] = include_bytes!("../tests/fixtures/omni_gg_left.bin");
+    const GG_RIGHT: &[u8] = include_bytes!("../tests/fixtures/omni_gg_right.bin");
+
+    /// Decodes a captured Omni report into its header and pixels.
+    fn decode(report: &[u8]) -> (usize, usize, usize, usize, Vec<bool>) {
+        assert_eq!(report.len(), OMNI_REPORT_SIZE);
+        assert_eq!(report[0], 0x01);
+        assert_eq!(report[1], 0x93);
+        let (x, y, w, h) = (
+            report[2] as usize,
+            report[3] as usize,
+            report[4] as usize,
+            report[5] as usize,
+        );
+        let mut pixels = Vec::with_capacity(w * h);
+        for cx in 0..w {
+            for cy in 0..h {
+                let bit = cx * h + cy;
+                pixels.push(report[6 + bit / 8] >> (bit % 8) & 1 == 1);
+            }
+        }
+        (x, y, w, h, pixels)
+    }
+
+    #[test]
+    fn omni_matches_captured_gg_reports() {
+        for captured in [GG_LEFT, GG_RIGHT] {
+            let (x, y, w, h, pixels) = decode(captured);
+            assert_eq!((y, w, h), (OMNI_Y_OFFSET, 64, 56));
+            // Build the content-space bitmap (128 x 52) this report draws from.
+            let mut bitmap = Bitmap::new(SCREEN_WIDTH, OMNI_SCREEN_HEIGHT, false);
+            for cx in 0..w {
+                for cy in 0..OMNI_SCREEN_HEIGHT {
+                    bitmap.data.set((x + cx) + cy * SCREEN_WIDTH, pixels[cx * h + cy]);
+                }
+            }
+            let drawable = ReportDrawable {
+                bitmap: &bitmap,
+                w,
+                h: OMNI_SCREEN_HEIGHT,
+                dst_x: x,
+                dst_y: 0,
+                src_x: x,
+                src_y: 0,
+            };
+            assert_eq!(encode_report(DeviceModel::NovaProOmni, 0x01, &drawable), captured);
+        }
+    }
+
+    #[test]
+    fn nova_pro_report_layout_unchanged() {
+        let mut bitmap = Bitmap::new(64, 8, false);
+        bitmap.data.set(0, true); // top-left pixel
+        let drawable = ReportDrawable {
+            bitmap: &bitmap,
+            w: 64,
+            h: 8,
+            dst_x: 0,
+            dst_y: 0,
+            src_x: 0,
+            src_y: 0,
+        };
+        let report = encode_report(DeviceModel::NovaPro, 0x06, &drawable);
+        assert_eq!(report.len(), SCREEN_REPORT_SIZE);
+        assert_eq!(&report[..6], &[0x06, 0x93, 0, 0, 64, 8]);
+        assert_eq!(report[6], 0x01);
+        assert!(report[7..].iter().all(|&b| b == 0));
     }
 }
